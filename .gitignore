@@ -1,0 +1,7 @@
+/frontend/node_modules
+/frontend/build
+/frontend/.env
+/frontned/src/data/element_supply.json
+/elements_supply.json
+/elements_supply_enriched.json
+/element_enrichment_prices.json

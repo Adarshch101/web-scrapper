@@ -46,10 +46,12 @@ STOPWORDS = {
 }
 
 def clean_and_tokenize(text):
-    """Clean text by removing punctuation and split into lowercase words."""
+    """Clean text by removing punctuation and split into lowercase words, substituting 'x' as a separator."""
     if not text:
         return set()
-    cleaned = re.sub(r'[^\w\s\.]', ' ', text.lower())
+    # Replace 'x' when it is next to a digit (e.g. 6.5x9.5 -> 6.5 9.5) to fix boundaries
+    text_clean = re.sub(r'(\d)\s*x\s*(\d)', r'\1 \2', text.lower())
+    cleaned = re.sub(r'[^\w\s\.]', ' ', text_clean)
     words = cleaned.split()
     return {w for w in words if w not in STOPWORDS and len(w) > 0}
 
@@ -57,16 +59,37 @@ def extract_numbers_and_dimensions(text):
     """Extract numbers, decimals, and size specifiers (like 2.75, 21, 4mil)."""
     if not text:
         return set()
-    text_lower = text.lower()
-    numbers = re.findall(r'\b\d+(?:\.\d+)?\b', text_lower)
-    units = re.findall(r'\b\d+(?:\.\d+)?(?:mil|oz|lb|g|cs|in|mm|cm)\b', text_lower)
+    text_clean = re.sub(r'(\d)\s*x\s*(\d)', r'\1 \2', text.lower())
+    numbers = re.findall(r'\b\d+(?:\.\d+)?\b', text_clean)
+    units = re.findall(r'\b\d+(?:\.\d+)?(?:mil|oz|lb|g|cs|in|mm|cm)\b', text_clean)
     return set(numbers + units)
+
+def parse_dimensions(text):
+    """
+    Extract dimensional tuples, e.g. "6.5\" x 9.5\"" -> {(6.5, 9.5)}
+    Handles 2D and 3D measurements.
+    """
+    if not text:
+        return set()
+    # Normalize text by stripping quotes, inch symbols, and spaces
+    normalized = text.lower()
+    normalized = re.sub(r'[\"\']', '', normalized)
+    normalized = re.sub(r'\bin\b', '', normalized)
+    # Match number sequences separated by 'x'
+    matches = re.findall(r'\b\d+(?:\.\d+)?(?:\s*x\s*\d+(?:\.\d+)?){1,2}\b', normalized)
+    dims = []
+    for m in matches:
+        parts = [float(p.strip()) for p in m.split('x') if p.strip()]
+        if len(parts) >= 2:
+            dims.append(tuple(parts))
+    return set(dims)
 
 def is_exact_match(product_title, result_title, result_desc):
     """
     Verifies that a search result is an exact match for the product title.
-    1. Numbers/Dimensions check: All numbers/units in the product title must exist in the result.
-    2. Keyword overlap: At least 65% of product title words must overlap with the result title + body.
+    1. Dimension Check: Dimension values (e.g. 6.5x9.5) must strictly intersect.
+    2. Numbers/Dimensions check: All numbers/units in the product title must exist in the result.
+    3. Keyword overlap: At least 65% of product title words must overlap with the result title + body.
     """
     p_title_words = clean_and_tokenize(product_title)
     if not p_title_words:
@@ -75,7 +98,29 @@ def is_exact_match(product_title, result_title, result_desc):
     result_text = f"{result_title or ''} {result_desc or ''}"
     r_words = clean_and_tokenize(result_text)
     
-    # 1. Number/Dimension check
+    # 1. Strict Dimension Checks
+    p_dims = parse_dimensions(product_title)
+    r_title_dims = parse_dimensions(result_title)
+    
+    if p_dims:
+        # If product title has dimensions, the result must match
+        if not r_title_dims:
+            # Fallback to search body/description dimensions
+            r_body_dims = parse_dimensions(result_desc)
+            if not p_dims.intersection(r_body_dims):
+                logger.debug(f"Dimension mismatch: Product dimensions {p_dims} not found in search description {r_body_dims}")
+                return False
+        else:
+            # Both have dimensions, they must strictly match/intersect
+            if not p_dims.intersection(r_title_dims):
+                logger.debug(f"Dimension mismatch: Product dimensions {p_dims} do not match result title dimensions {r_title_dims}")
+                return False
+    elif r_title_dims:
+        # Product has no dimensions but search title lists dimensions -> sizing mismatch
+        logger.debug(f"Dimension mismatch: Product has no dimensions, but result title lists {r_title_dims}")
+        return False
+
+    # 2. Number/Dimension check
     p_nums = extract_numbers_and_dimensions(product_title)
     r_nums = extract_numbers_and_dimensions(result_text)
     
@@ -98,11 +143,11 @@ def is_exact_match(product_title, result_title, result_desc):
                 logger.debug(f"Dimension mismatch: Number/unit '{num}' not found in search result numbers {r_nums}")
                 return False
 
-    # 2. Keyword overlap check
+    # 3. Keyword overlap check
     overlap = p_title_words.intersection(r_words)
     overlap_ratio = len(overlap) / len(p_title_words)
     
-    logger.debug(f"Checking match: '{product_title}' VS '{result_title}' - Overlap: {overlap_ratio:.2f}")
+    logger.debug(f"Overlap check: '{product_title}' VS '{result_title}' - Ratio: {overlap_ratio:.2f}")
     return overlap_ratio >= 0.65
 
 def extract_price_from_snippet(text):

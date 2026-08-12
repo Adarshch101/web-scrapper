@@ -2,18 +2,62 @@ import React, { useState, useMemo } from 'react';
 import productsData from './data/elements_supply.json';
 import ProductTable from './components/ProductTable';
 import ProductModal from './components/ProductModal';
+import PriceAdjustModal from './components/PriceAdjustModal';
 import { Search, RotateCcw, Package, ArrowRight, ArrowLeft } from 'lucide-react';
 
 export default function App() {
+  // Load products catalog into local state to support editing
+  const [products, setProducts] = useState(productsData);
   const [searchQuery, setSearchQuery] = useState('');
+  const [showEnrichedOnly, setShowEnrichedOnly] = useState(false);
   const [currentPage, setCurrentPage] = useState(1);
-  const [itemsPerPage, setItemsPerPage] = useState(15);
+  const [itemsPerPage] = useState(15); // Fixed to 15 items per page by default
   const [sortConfig, setSortConfig] = useState({ key: 'title', direction: 'asc' });
   const [selectedProduct, setSelectedProduct] = useState(null);
+  
+  // State to track which product is currently having its price adjusted
+  const [adjustingProduct, setAdjustingProduct] = useState(null);
 
-  // 1. Filter products locally based on query
+  // Precompute the total number of products that have search results
+  const enrichedCount = useMemo(() => {
+    return products.filter(p => p.search_results && p.search_results.length > 0).length;
+  }, [products]);
+
+  // Handle inline price update and auto-save silently to disk
+  const handleUpdatePrice = async (productId, newPrice) => {
+    const updatedProducts = products.map(p => {
+      if (p.id === productId) {
+        return { ...p, price: String(newPrice) };
+      }
+      return p;
+    });
+    
+    // Update local React state instantly
+    setProducts(updatedProducts);
+
+    // Auto-save changes to the source JSON file on disk in the background
+    try {
+      await fetch('/api/save-prices', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(updatedProducts)
+      });
+    } catch (err) {
+      console.error('Failed to auto-save price adjustments to disk:', err);
+    }
+  };
+
+  // 1. Filter products locally based on query and toggle state
   const filteredProducts = useMemo(() => {
-    return productsData.filter(product => {
+    return products.filter(product => {
+      // If "Enriched Only" filter is active, require search results
+      if (showEnrichedOnly) {
+        const hasResults = product.search_results && product.search_results.length > 0;
+        if (!hasResults) return false;
+      }
+
       const q = searchQuery.toLowerCase().trim();
       if (!q) return true;
       
@@ -25,7 +69,7 @@ export default function App() {
 
       return idMatch || titleMatch || vendorMatch || skuMatch || typeMatch;
     });
-  }, [searchQuery]);
+  }, [products, searchQuery, showEnrichedOnly]);
 
   // Reset page when search query changes
   const handleSearchChange = (e) => {
@@ -36,6 +80,7 @@ export default function App() {
   // Reset all filters
   const resetFilters = () => {
     setSearchQuery('');
+    setShowEnrichedOnly(false);
     setSortConfig({ key: 'title', direction: 'asc' });
     setCurrentPage(1);
   };
@@ -122,83 +167,65 @@ export default function App() {
   }, [currentPage, totalPages]);
 
   return (
-    <div className="min-h-screen bg-white text-zinc-800 font-sans p-4 md:p-6 selection:bg-zinc-900 selection:text-white">
+    <div className="min-h-screen bg-white text-zinc-800 font-sans pt-2 pb-4 px-4 md:pt-3 md:pb-6 md:px-6 selection:bg-zinc-900 selection:text-white">
       
       {/* Main Container */}
-      <div className="max-w-7xl mx-auto">
+      <div className="w-full mx-auto px-1 sm:px-2 md:px-4">
         
-        {/* Minimal Header with Enhanced Off-Black and Muted Text Colors */}
-        <header className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 mb-6 pb-4 border-b border-zinc-100">
+        {/* Minimal Header with Reduced Spacing */}
+        <header className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 mb-3 pb-2 border-b border-zinc-100">
           <div>
-            <div className="flex items-center gap-1.5 mb-1.5">
+            <div className="flex items-center gap-1.5 mb-1">
               <Package className="w-3.5 h-3.5 text-zinc-400" />
               <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 font-mono">Catalog Dashboard</span>
             </div>
-            <h1 className="text-2xl md:text-3xl font-light tracking-tight text-zinc-900 uppercase">Elements Supply</h1>
-            <p className="text-zinc-500 text-xs mt-0.5">
-              Viewing <span className="text-zinc-900 font-medium">{productsData.length}</span> items in a clean layout.
+            <h1 className="text-xl md:text-2xl font-light tracking-tight text-zinc-900 uppercase">Elements Supply</h1>
+            <p className="text-zinc-500 text-[11px] mt-0.5">
+              Viewing <span className="text-zinc-900 font-medium">{products.length}</span> items in a compact design.
             </p>
           </div>
 
-          <div className="flex items-center gap-2">
-            <span className="bg-zinc-50 border border-zinc-200 text-zinc-500 text-[10px] px-2.5 py-1 rounded-sm font-mono tracking-wider">
-              LOCAL DATA
+          {/* Stats indicator */}
+          <div className="flex items-center gap-3">
+            <span className="bg-zinc-50 text-zinc-500 text-[10px] px-2.5 py-1 rounded-sm font-mono tracking-wider font-semibold">
+              ENRICHED: {enrichedCount} / {products.length}
             </span>
           </div>
         </header>
 
-        {/* Minimal Statistics Row with Muted Secondary Labels */}
-        <section className="grid grid-cols-2 md:grid-cols-4 gap-px bg-zinc-200 border border-zinc-200 rounded-sm overflow-hidden mb-6">
-          <div className="bg-white p-3">
-            <div className="text-zinc-400 text-[9px] uppercase tracking-wider font-mono mb-0.5">Total Catalog</div>
-            <div className="text-xl font-light leading-tight text-zinc-900">{productsData.length}</div>
-          </div>
-          <div className="bg-white p-3">
-            <div className="text-zinc-400 text-[9px] uppercase tracking-wider font-mono mb-0.5">Found Products</div>
-            <div className="text-xl font-light leading-tight text-zinc-700">{filteredProducts.length}</div>
-          </div>
-          <div className="bg-white p-3">
-            <div className="text-zinc-400 text-[9px] uppercase tracking-wider font-mono mb-0.5">Per Page</div>
-            <select 
-              value={itemsPerPage} 
-              onChange={(e) => {
-                setItemsPerPage(Number(e.target.value));
-                setCurrentPage(1);
-              }}
-              className="bg-transparent text-zinc-900 text-xl font-light leading-tight outline-none cursor-pointer border-none p-0 focus:ring-0 appearance-none"
-            >
-              <option value="15" className="bg-white text-zinc-950">15 items</option>
-              <option value="30" className="bg-white text-zinc-950">30 items</option>
-              <option value="50" className="bg-white text-zinc-950">50 items</option>
-              <option value="100" className="bg-white text-zinc-950">100 items</option>
-            </select>
-          </div>
-          <div className="bg-white p-3">
-            <div className="text-zinc-400 text-[9px] uppercase tracking-wider font-mono mb-0.5">Sorted By</div>
-            <div className="text-xs font-mono text-zinc-600 truncate mt-0.5 uppercase tracking-wide">
-              {sortConfig.key} ({sortConfig.direction})
-            </div>
-          </div>
-        </section>
-
-        {/* Minimal Search/Filters Toolbar with Clean Text Contrast */}
-        <section className="flex flex-col sm:flex-row items-center gap-3 mb-4">
-          <div className="relative w-full sm:w-80 flex-shrink-0">
+        {/* Minimal Search/Filters Toolbar with Reduced Spacing */}
+        <section className="flex flex-col sm:flex-row items-center gap-3 mb-2.5">
+          <div className="relative w-full sm:w-72 flex-shrink-0">
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400" />
             <input 
               type="text" 
               placeholder="Search items..."
               value={searchQuery}
               onChange={handleSearchChange}
-              className="w-full pl-9 pr-3 py-1.5 bg-white border border-zinc-200 focus:border-zinc-800 rounded-sm text-zinc-800 text-xs outline-none transition-all placeholder:text-zinc-400 focus:ring-0"
+              className="w-full pl-9 pr-3 py-1.5 bg-zinc-50 hover:bg-zinc-100 focus:bg-zinc-50 rounded-sm text-zinc-800 text-xs outline-none transition-all placeholder:text-zinc-400 focus:ring-0 border-none"
             />
           </div>
 
+          {/* Enriched Only toggle */}
+          <button
+            onClick={() => {
+              setShowEnrichedOnly(!showEnrichedOnly);
+              setCurrentPage(1);
+            }}
+            className={`flex items-center gap-1.5 px-3 py-1.5 text-[10px] transition-all cursor-pointer rounded-sm uppercase tracking-wider font-mono border-none ${
+              showEnrichedOnly 
+                ? 'bg-zinc-900 text-white' 
+                : 'bg-zinc-50 text-zinc-500 hover:bg-zinc-100 hover:text-black'
+            }`}
+          >
+            <span>Show Enriched Only ({enrichedCount})</span>
+          </button>
+
           {/* Reset Filters */}
-          {(searchQuery || sortConfig.key !== 'title' || sortConfig.direction !== 'asc') && (
+          {(searchQuery || showEnrichedOnly || sortConfig.key !== 'title' || sortConfig.direction !== 'asc') && (
             <button
               onClick={resetFilters}
-              className="flex items-center gap-1 px-3 py-1.5 text-[10px] bg-zinc-50 border border-zinc-200 hover:bg-zinc-900 hover:text-white hover:border-zinc-900 transition-all cursor-pointer rounded-sm uppercase tracking-wider font-mono text-zinc-650"
+              className="flex items-center gap-1 px-3 py-1.5 text-[10px] bg-zinc-50 hover:bg-zinc-100 transition-all cursor-pointer rounded-sm uppercase tracking-wider font-mono text-zinc-500 border-none"
             >
               <RotateCcw className="w-3 h-3" />
               <span>Clear</span>
@@ -215,19 +242,20 @@ export default function App() {
           </div>
         </section>
 
-        {/* Compact Product Table */}
-        <main className="mb-4">
+        {/* Compact Product Table with External Matches & Adjustable Prices */}
+        <main className="mb-3">
           <ProductTable 
             products={paginatedProducts} 
             onSelectProduct={setSelectedProduct} 
             sortConfig={sortConfig}
             onSort={handleSort}
+            onOpenPriceMatch={setAdjustingProduct}
           />
         </main>
 
-        {/* Clean Pagination Bar (Enhanced Text Colors) */}
+        {/* Clean Pagination Bar - Borderless controls */}
         {totalPages > 1 && (
-          <footer className="flex flex-col sm:flex-row items-center justify-between gap-4 py-4 border-t border-zinc-150">
+          <footer className="flex flex-col sm:flex-row items-center justify-between gap-4 py-3 border-t border-zinc-100">
             <div className="text-[10px] text-zinc-400 font-mono tracking-wider uppercase">
               PAGE {currentPage} OF {totalPages}
             </div>
@@ -238,7 +266,7 @@ export default function App() {
               <button
                 onClick={() => setCurrentPage(prev => Math.max(prev - 1, 1))}
                 disabled={currentPage === 1}
-                className="flex items-center justify-center p-2 border border-zinc-200 hover:border-zinc-800 disabled:border-zinc-100 hover:bg-zinc-50 disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:border-zinc-100 text-zinc-800 rounded-sm transition-all cursor-pointer disabled:cursor-not-allowed"
+                className="flex items-center justify-center p-2 bg-zinc-50 hover:bg-zinc-100 disabled:bg-zinc-50 disabled:opacity-30 text-zinc-800 rounded-sm transition-all cursor-pointer disabled:cursor-not-allowed border-none"
               >
                 <ArrowLeft className="w-3.5 h-3.5" />
               </button>
@@ -257,10 +285,10 @@ export default function App() {
                     <button
                       key={`page-${page}`}
                       onClick={() => setCurrentPage(page)}
-                      className={`min-w-[28px] h-[28px] flex items-center justify-center text-[11px] font-mono border rounded-sm transition-all cursor-pointer ${
+                      className={`min-w-[28px] h-[28px] flex items-center justify-center text-[11px] font-mono rounded-sm transition-all cursor-pointer border-none ${
                         currentPage === page
-                          ? 'bg-zinc-900 text-white border-zinc-900 font-semibold'
-                          : 'bg-transparent text-zinc-500 border-zinc-200 hover:border-zinc-800 hover:text-zinc-950'
+                          ? 'bg-zinc-900 text-white font-semibold'
+                          : 'bg-zinc-50 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-955'
                       }`}
                     >
                       {page}
@@ -273,7 +301,7 @@ export default function App() {
               <button
                 onClick={() => setCurrentPage(prev => Math.min(prev + 1, totalPages))}
                 disabled={currentPage === totalPages}
-                className="flex items-center justify-center p-2 border border-zinc-200 hover:border-zinc-800 disabled:border-zinc-100 hover:bg-zinc-50 disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:border-zinc-100 text-zinc-800 rounded-sm transition-all cursor-pointer disabled:cursor-not-allowed"
+                className="flex items-center justify-center p-2 bg-zinc-50 hover:bg-zinc-100 disabled:bg-zinc-50 disabled:opacity-30 text-zinc-800 rounded-sm transition-all cursor-pointer disabled:cursor-not-allowed border-none"
               >
                 <ArrowRight className="w-3.5 h-3.5" />
               </button>
@@ -288,6 +316,15 @@ export default function App() {
         <ProductModal 
           product={selectedProduct} 
           onClose={() => setSelectedProduct(null)} 
+        />
+      )}
+
+      {/* Price Adjust Modal */}
+      {adjustingProduct && (
+        <PriceAdjustModal
+          product={adjustingProduct}
+          onClose={() => setAdjustingProduct(null)}
+          onSavePrice={handleUpdatePrice}
         />
       )}
 

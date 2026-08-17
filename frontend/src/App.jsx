@@ -23,7 +23,7 @@ export default function App() {
     return products.filter(p => p.search_results && p.search_results.length > 0).length;
   }, [products]);
 
-  // Handle inline price update and auto-save silently to disk
+  // Handle inline price update and auto-save silently to disk and live Shopify site
   const handleUpdatePrice = async (productId, newPrice) => {
     const updatedProducts = products.map(p => {
       if (p.id === productId) {
@@ -35,17 +35,23 @@ export default function App() {
     // Update local React state instantly
     setProducts(updatedProducts);
 
-    // Auto-save changes to the source JSON file on disk in the background
+    // Auto-save changes to the source JSON file on disk and Shopify API in the background
     try {
-      await fetch('/api/save-prices', {
+      const res = await fetch('/api/save-prices', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json'
         },
-        body: JSON.stringify(updatedProducts)
+        body: JSON.stringify({
+          productId,
+          newPrice,
+          updatedProducts
+        })
       });
+      const resJson = await res.json();
+      console.log('Update result:', resJson.message, resJson.shopifyMessage || '');
     } catch (err) {
-      console.error('Failed to auto-save price adjustments to disk:', err);
+      console.error('Failed to auto-save price adjustments:', err);
     }
   };
 
@@ -172,7 +178,7 @@ export default function App() {
       {/* Main Container */}
       <div className="w-full mx-auto px-1 sm:px-2 md:px-4">
         
-        {/* Minimal Header with Reduced Spacing */}
+        {/* Minimal Header */}
         <header className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 mb-3 pb-2 border-b border-zinc-100">
           <div>
             <div className="flex items-center gap-1.5 mb-1">
@@ -193,7 +199,7 @@ export default function App() {
           </div>
         </header>
 
-        {/* Minimal Search/Filters Toolbar with Reduced Spacing */}
+        {/* Minimal Search/Filters Toolbar */}
         <section className="flex flex-col sm:flex-row items-center gap-3 mb-2.5">
           <div className="relative w-full sm:w-72 flex-shrink-0">
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400" />
@@ -242,7 +248,7 @@ export default function App() {
           </div>
         </section>
 
-        {/* Compact Product Table with External Matches & Adjustable Prices */}
+        {/* Compact Product Table */}
         <main className="mb-3">
           <ProductTable 
             products={paginatedProducts} 
@@ -253,7 +259,7 @@ export default function App() {
           />
         </main>
 
-        {/* Clean Pagination Bar - Borderless controls */}
+        {/* Clean Pagination Bar */}
         {totalPages > 1 && (
           <footer className="flex flex-col sm:flex-row items-center justify-between gap-4 py-3 border-t border-zinc-100">
             <div className="text-[10px] text-zinc-400 font-mono tracking-wider uppercase">

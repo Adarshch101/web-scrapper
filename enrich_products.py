@@ -16,7 +16,7 @@ import re
 import random
 import logging
 import argparse
-from urllib.parse import urlparse
+from urllib.parse import urlparse, unquote
 import requests
 from bs4 import BeautifulSoup
 from ddgs import DDGS
@@ -45,6 +45,12 @@ STOPWORDS = {
     'or', 'but', 'is', 'are', 'was', 'were', 'be', 'been', 'being', 'this', 'that'
 }
 
+# Domains to explicitly exclude from results
+EXCLUDED_DOMAINS = {
+    'elementssupply.com',
+    'systempkg.com'
+}
+
 def clean_and_tokenize(text):
     """Clean text by removing punctuation and split into lowercase words, substituting 'x' as a separator."""
     if not text:
@@ -55,10 +61,26 @@ def clean_and_tokenize(text):
     words = cleaned.split()
     return {w for w in words if w not in STOPWORDS and len(w) > 0}
 
+def normalize_smart_quotes(text):
+    """
+    Normalizes smart double quotes, smart single quotes, and non-breaking spaces
+    to their standard ASCII equivalents.
+    """
+    if not text:
+        return ""
+    # Replace smart double quotes
+    text = re.sub(r'[\u201c\u201d\u201e\u201f\u2033\u2036]', '"', text)
+    # Replace smart single quotes/apostrophes
+    text = re.sub(r'[\u2018\u2019\u201a\u201b\u2032\u2035]', "'", text)
+    # Replace non-breaking spaces
+    text = text.replace('\u00a0', ' ')
+    return text
+
 def extract_numbers_and_dimensions(text):
     """Extract numbers, decimals, and size specifiers (like 2.75, 21, 4mil)."""
     if not text:
         return set()
+    text = normalize_smart_quotes(text)
     text_clean = re.sub(r'(\d)\s*x\s*(\d)', r'\1 \2', text.lower())
     numbers = re.findall(r'\b\d+(?:\.\d+)?\b', text_clean)
     units = re.findall(r'\b\d+(?:\.\d+)?(?:mil|oz|lb|g|cs|in|mm|cm)\b', text_clean)
@@ -71,6 +93,7 @@ def parse_dimensions(text):
     """
     if not text:
         return set()
+    text = normalize_smart_quotes(text)
     # Normalize text by stripping quotes, inch symbols, and spaces
     normalized = text.lower()
     normalized = re.sub(r'[\"\']', '', normalized)
@@ -84,71 +107,156 @@ def parse_dimensions(text):
             dims.append(tuple(parts))
     return set(dims)
 
+def parse_thickness(text):
+    """
+    Extracts thickness (Mil, Micron or Gauge) from text.
+    Normalizes gauge to mil (100 gauge = 1 mil).
+    """
+    if not text:
+        return None
+    text = normalize_smart_quotes(text)
+    match = re.search(r'\b(\d+(?:\.\d+)?)\s*(mil|micron|mic|gauge|ga)\b', text.lower())
+    if match:
+        val = float(match.group(1))
+        unit = match.group(2)
+        if unit in ('gauge', 'ga'):
+            val = val / 100.0
+            unit = 'mil'
+        elif unit in ('mic', 'micron'):
+            unit = 'micron'
+        return (val, unit)
+    return None
+
+def parse_pack_size(text):
+    """
+    Extracts pack size (e.g. 1000/Case, 500 Bags, etc.) from text.
+    """
+    if not text:
+        return None
+    text = normalize_smart_quotes(text)
+    text_clean = re.sub(r'(\d),(\d{3})', r'\1\2', text.lower())
+    # Match things like "1000/cs", "1000/case", "1000 per case", "1000 bags/case", "1000/box", "1000/pack", "1000/rl", "1000/roll"
+    match = re.search(r'\b(\d+)\s*(?:bags|pieces|pcs|rolls|rls)?\s*(?:\/|per\s+|\s+in\s+a\s+)?(?:cs|case|box|pack|pkg|roll|rl)\b', text_clean)
+    if match:
+        return int(match.group(1))
+    # Also match plain "pack of 1000" or "box of 1000"
+    match2 = re.search(r'\b(?:pack|box|case|roll)\s+of\s+(\d+)\b', text_clean)
+    if match2:
+        return int(match2.group(1))
+    return None
+
+def get_category(text):
+    """
+    Classifies the text into distinct categories based on keywords.
+    Ensures that trash liners are not matched with zip bags, vacuum bags, aprons, etc.
+    """
+    t = text.lower()
+    if 'vacuum' in t or 'vac' in t:
+        return 'vacuum'
+    if 'garment' in t or 'clothing' in t:
+        return 'garment'
+    if 'trash' in t or 'garbage' in t or 'liner' in t or 'refuse' in t:
+        return 'trash'
+    if 'apron' in t:
+        return 'apron'
+    if 'envelope' in t or 'mailer' in t:
+        return 'mailer'
+    if 'sheeting' in t or 'tarp' in t:
+        return 'sheeting'
+    return 'general'
+
 def is_exact_match(product_title, result_title, result_desc):
     """
     Verifies that a search result is an exact match for the product title.
-    1. Dimension Check: Dimension values (e.g. 6.5x9.5) must strictly intersect.
-    2. Numbers/Dimensions check: All numbers/units in the product title must exist in the result.
-    3. Keyword overlap: At least 65% of product title words must overlap with the result title + body.
+    Uses structural matching (dimension, thickness, pack size, category check).
     """
-    p_title_words = clean_and_tokenize(product_title)
-    if not p_title_words:
+    res_text = f"{result_title or ''} {result_desc or ''}"
+    
+    # 1. Category check
+    p_cat = get_category(product_title)
+    r_cat = get_category(res_text)
+    if p_cat != r_cat:
+        logger.debug(f"Category mismatch: '{p_cat}' vs '{r_cat}'")
         return False
-        
-    result_text = f"{result_title or ''} {result_desc or ''}"
-    r_words = clean_and_tokenize(result_text)
-    
-    # 1. Strict Dimension Checks
+
+    # 2. Dimension check
     p_dims = parse_dimensions(product_title)
-    r_title_dims = parse_dimensions(result_title)
-    
+    r_dims = parse_dimensions(result_title)
+    if not r_dims:
+        r_dims = parse_dimensions(result_desc)
+
     if p_dims:
-        # If product title has dimensions, the result must match
-        if not r_title_dims:
-            # Fallback to search body/description dimensions
-            r_body_dims = parse_dimensions(result_desc)
-            if not p_dims.intersection(r_body_dims):
-                logger.debug(f"Dimension mismatch: Product dimensions {p_dims} not found in search description {r_body_dims}")
+        # Convert dimensions to sorted tuples for order-independence
+        sorted_p_dims = {tuple(sorted(d)) for d in p_dims}
+        sorted_r_dims = {tuple(sorted(d)) for d in r_dims}
+        
+        match_found = False
+        for p_dim in sorted_p_dims:
+            for r_dim in sorted_r_dims:
+                if p_dim == r_dim:
+                    match_found = True
+                    break
+                # Handle 2D vs 3D dimension matching
+                # Check if the first two dimensions of 3D match the 2D
+                if len(p_dim) == 2 and len(r_dim) == 3:
+                    if p_dim[0] in r_dim and p_dim[1] in r_dim:
+                        match_found = True
+                        break
+                elif len(p_dim) == 3 and len(r_dim) == 2:
+                    if r_dim[0] in p_dim and r_dim[1] in p_dim:
+                        match_found = True
+                        break
+                        
+        if not match_found and r_dims:
+            logger.debug(f"Dimension mismatch: product {p_dims} vs result {r_dims}")
+            return False
+    elif r_dims:
+        # Product has no dimensions but search result does
+        logger.debug(f"Dimension mismatch: Product has no dimensions, but result has {r_dims}")
+        return False
+
+    # 3. Thickness/Mil check
+    p_thick = parse_thickness(product_title)
+    r_thick = parse_thickness(res_text)
+    if p_thick and r_thick:
+        # Both specified, they must match within tolerance
+        if p_thick[1] == r_thick[1]:
+            # Same units (e.g. mil or micron)
+            # Use a tolerance of 0.15 for mil, 2.5 for micron
+            tol = 0.15 if p_thick[1] == 'mil' else 2.5
+            if abs(p_thick[0] - r_thick[0]) > tol:
+                logger.debug(f"Thickness mismatch: product {p_thick} vs result {r_thick}")
                 return False
         else:
-            # Both have dimensions, they must strictly match/intersect
-            if not p_dims.intersection(r_title_dims):
-                logger.debug(f"Dimension mismatch: Product dimensions {p_dims} do not match result title dimensions {r_title_dims}")
-                return False
-    elif r_title_dims:
-        # Product has no dimensions but search title lists dimensions -> sizing mismatch
-        logger.debug(f"Dimension mismatch: Product has no dimensions, but result title lists {r_title_dims}")
-        return False
-
-    # 2. Number/Dimension check
-    p_nums = extract_numbers_and_dimensions(product_title)
-    r_nums = extract_numbers_and_dimensions(result_text)
-    
-    for num in p_nums:
-        if num not in r_nums:
-            try:
-                float_val = float(num)
-                matched = False
-                for r_num in r_nums:
-                    try:
-                        if abs(float(r_num) - float_val) < 0.001:
-                            matched = True
-                            break
-                    except ValueError:
-                        continue
-                if not matched:
-                    logger.debug(f"Dimension mismatch: Number '{num}' not found in search result numbers {r_nums}")
-                    return False
-            except ValueError:
-                logger.debug(f"Dimension mismatch: Number/unit '{num}' not found in search result numbers {r_nums}")
+            # Different units (mil vs micron)
+            # 1 mil = 25.4 microns
+            p_val_micron = p_thick[0] * 25.4 if p_thick[1] == 'mil' else p_thick[0]
+            r_val_micron = r_thick[0] * 25.4 if r_thick[1] == 'mil' else r_thick[0]
+            if abs(p_val_micron - r_val_micron) > 3.5:
+                logger.debug(f"Thickness unit mismatch: product {p_thick} vs result {r_thick}")
                 return False
 
-    # 3. Keyword overlap check
-    overlap = p_title_words.intersection(r_words)
-    overlap_ratio = len(overlap) / len(p_title_words)
-    
-    logger.debug(f"Overlap check: '{product_title}' VS '{result_title}' - Ratio: {overlap_ratio:.2f}")
-    return overlap_ratio >= 0.65
+    # 4. Pack size/Quantity check
+    p_pack = parse_pack_size(product_title)
+    r_pack = parse_pack_size(res_text)
+    if p_pack and r_pack:
+        if p_pack != r_pack:
+            logger.debug(f"Pack size mismatch: product {p_pack} vs result {r_pack}")
+            return False
+
+    # 5. Fallback keyword check if no structural fields exist
+    if not p_dims and not p_thick and not p_pack:
+        p_title_words = clean_and_tokenize(product_title)
+        r_words = clean_and_tokenize(res_text)
+        if not p_title_words:
+            return False
+        overlap = p_title_words.intersection(r_words)
+        overlap_ratio = len(overlap) / len(p_title_words)
+        if overlap_ratio < 0.65:
+            logger.debug(f"Keyword overlap mismatch: {product_title} vs {res_text} (Ratio: {overlap_ratio:.2f})")
+            return False
+
+    return True
 
 def extract_price_from_snippet(text):
     """Extract price value (e.g., $12.34 or $12) from snippet using regex, ignoring $0.00."""
@@ -251,34 +359,164 @@ def get_domain(url):
     except Exception:
         return ""
 
+def is_excluded_domain(url):
+    domain = get_domain(url).lower()
+    for ed in EXCLUDED_DOMAINS:
+        if domain == ed or domain.endswith('.' + ed):
+            return True
+    return False
+
+def search_ddg_html(query):
+    """
+    Fetches search listings from DuckDuckGo HTML-only GET interface using httpx with HTTP/2.
+    This prevents fingerprint mismatch and blocks/captchas.
+    Returns a list of dicts with keys: 'title', 'href', 'body'.
+    """
+    import httpx
+    url = "https://html.duckduckgo.com/html/"
+    results = []
+    
+    # Mirror the same headers we tested successfully to bypass detection
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7',
+        'Accept-Language': 'en-US,en;q=0.9',
+        'Accept-Encoding': 'gzip, deflate, br',
+        'Referer': 'https://duckduckgo.com/',
+    }
+    
+    try:
+        with httpx.Client(http2=True, headers=headers, follow_redirects=True, timeout=8.0) as client:
+            response = client.get(url, params={'q': query})
+            if response.status_code == 200:
+                import base64
+                soup = BeautifulSoup(response.text, 'html.parser')
+                for res in soup.select('.result__body'):
+                    a = res.select_one('.result__a')
+                    snippet = res.select_one('.result__snippet')
+                    if a and a.get('href'):
+                        href = a['href']
+                        
+                        # Case 1: Standard Redirect (uddg=)
+                        if 'uddg=' in href:
+                            href = unquote(href.split('uddg=')[1].split('&')[0])
+                            
+                        # Case 2: Sponsored Ad Redirect (y.js)
+                        elif 'y.js' in href and 'u3=' in href:
+                            try:
+                                u3_encoded = href.split('u3=')[1].split('&')[0]
+                                u3_decoded = unquote(u3_encoded)
+                                if 'u=' in u3_decoded:
+                                    u_encoded = u3_decoded.split('u=')[1].split('&')[0]
+                                    u_decoded = unquote(u_encoded)
+                                    b64_str = u_encoded.replace('-', '+').replace('_', '/')
+                                    padding = len(b64_str) % 4
+                                    if padding:
+                                        b64_str += '=' * (4 - padding)
+                                    decoded = base64.b64decode(b64_str).decode('utf-8', errors='ignore')
+                                    href = unquote(decoded)
+                            except Exception:
+                                pass
+                                
+                        # Ensure absolute url if relative
+                        if href.startswith('/'):
+                            href = 'https://duckduckgo.com' + href
+                            
+                        # If it's still a DuckDuckGo link after decoding attempt, ignore it
+                        if 'duckduckgo.com' in href:
+                            continue
+                            
+                        results.append({
+                            'title': a.get_text().strip(),
+                            'href': href,
+                            'body': snippet.get_text().strip() if snippet else ""
+                        })
+    except Exception as e:
+        logger.debug(f"DuckDuckGo HTML GET via httpx/HTTP2 failed: {e}")
+    return results
+
+def search_bing_us(query):
+    """
+    Fetches search listings from Bing Search forced to US market.
+    Decodes Bing click tracker redirects via base64.
+    Returns a list of dicts with keys: 'title', 'href', 'body'.
+    """
+    url = "https://www.bing.com/search"
+    params = {
+        'q': query,
+        'setmkt': 'en-US',
+        'setlang': 'en',
+        'cc': 'US'
+    }
+    results = []
+    try:
+        response = requests.get(url, params=params, headers=HEADERS, timeout=8)
+        if response.status_code == 200:
+            import base64
+            soup = BeautifulSoup(response.text, 'html.parser')
+            for li in soup.select('li.b_algo'):
+                h2 = li.find('h2')
+                a = li.find('a')
+                p = li.find('p')
+                if a and a.get('href') and h2:
+                    href = a['href']
+                    # Decode Bing click tracking redirects
+                    if 'bing.com/ck/a?!' in href and 'u=' in href:
+                        match = re.search(r'[?&]u=a[01]([a-zA-Z0-9_-]+={0,2})', href)
+                        if match:
+                            try:
+                                b64_str = match.group(1).replace('-', '+').replace('_', '/')
+                                padding = len(b64_str) % 4
+                                if padding:
+                                    b64_str += '=' * (4 - padding)
+                                decoded_url = base64.b64decode(b64_str).decode('utf-8', errors='ignore')
+                                if decoded_url.startswith('http'):
+                                    href = decoded_url
+                            except Exception:
+                                pass
+                    results.append({
+                        'title': h2.get_text().strip(),
+                        'href': href,
+                        'body': p.get_text().strip() if p else ""
+                    })
+    except Exception as e:
+        logger.debug(f"Bing US search fallback failed: {e}")
+    return results
+
 def search_product(product, delay_range=(2.5, 4.5)):
     """
-    Searches DuckDuckGo (via DDGS) for the product title.
+    Searches DuckDuckGo HTML GET for the product title.
+    If rate-limited or returns 0 results, automatically falls back to Bing US Search.
     Returns a list of top 10 exact-matching search results.
     """
     title = product.get('title', '')
     if not title:
         return []
 
-    clean_title = title.replace('"', ' ').replace("'", ' ').strip()
-    query = f'"{clean_title}"'
-    logger.info(f"Searching: {query}")
-    
-    results = []
+    # Clean and simplify search query:
+    query = normalize_smart_quotes(title)
+    query = re.sub(r'\([\d\w/\s]+\)', '', query) # Remove brackets like (1000/CS) or (300/RL)
+    query = re.sub(r'-\s*\d+,\d+\s*/\s*(?:Case|CS|RL|Roll|Pack)\b', '', query, flags=re.IGNORECASE)
+    query = re.sub(r'-\s*\d+\s*/\s*(?:Case|CS|RL|Roll|Pack)\b', '', query, flags=re.IGNORECASE)
+    query = re.sub(r'-\s*\d+\s*(?:Bags|Rolls|Pieces)?\s*/\s*(?:Case|CS|RL|Roll|Pack)\b', '', query, flags=re.IGNORECASE)
+    # Strip quotes
+    query = query.replace('"', ' ').replace("'", ' ')
+    # Replace multiple spaces
+    query = re.sub(r'\s+', ' ', query).strip()
+
+    logger.info(f"Searching: '{query}' (Original: '{title}')")
+
     raw_results = []
     
-    try:
-        with DDGS() as ddgs:
-            raw_results = list(ddgs.text(query, max_results=20))
-    except Exception as e:
-        logger.warning(f"Quoted query issues: {e}. Retrying unquoted...")
-        try:
-            time.sleep(random.uniform(*delay_range))
-            with DDGS() as ddgs:
-                raw_results = list(ddgs.text(clean_title, max_results=20))
-        except Exception as ex:
-            logger.error(f"Search failed: {ex}")
-            return None
+    # 1. Try DuckDuckGo HTML GET interface
+    logger.info("Trying DuckDuckGo HTML GET...")
+    raw_results = search_ddg_html(query)
+    
+    # 2. Try Bing US search interface if DDG yields nothing or is blocked
+    if not raw_results:
+        logger.info("DuckDuckGo HTML GET returned 0 results or failed. Retrying with Bing US...")
+        time.sleep(random.uniform(*delay_range))
+        raw_results = search_bing_us(query)
 
     # Filter results for exact matching
     matched_results = []
@@ -287,27 +525,16 @@ def search_product(product, delay_range=(2.5, 4.5)):
         res_body = res.get('body', '')
         res_url = res.get('href', '')
         
+        # Exclude specific domains requested by the user
+        if is_excluded_domain(res_url):
+            logger.debug(f"Excluding domain match: {res_url}")
+            continue
+            
         if is_exact_match(title, res_title, res_body):
             matched_results.append(res)
 
-    # Unquoted search fallback
-    if not matched_results and query != clean_title:
-        logger.info(f"Quoted search returned 0 matches. Retrying unquoted fallback...")
-        try:
-            time.sleep(random.uniform(*delay_range))
-            with DDGS() as ddgs:
-                raw_results = list(ddgs.text(clean_title, max_results=20))
-            for res in raw_results:
-                res_title = res.get('title', '')
-                res_body = res.get('body', '')
-                res_url = res.get('href', '')
-                if is_exact_match(title, res_title, res_body):
-                    matched_results.append(res)
-        except Exception as e:
-            logger.error(f"Unquoted search fallback failed: {e}")
-
     # Build final list (up to 10), fetching prices if not in snippet
-    # Limit live URL price fetches to top 3 to prevent script from running too slowly
+    results = []
     url_price_fetch_limit = 3
     url_price_fetched_count = 0
 
@@ -338,7 +565,7 @@ def search_product(product, delay_range=(2.5, 4.5)):
         logger.debug(f"Final match: [{website}] {res_title} (Price: {price})")
 
     time.sleep(random.uniform(*delay_range))
-    logger.info(f"Collected {len(results)} exact-match results for '{title}'.")
+    logger.info(f"Collected {len(results)} exact-match results (priority domains prioritized) for '{title}'.")
     return results
 
 def load_products(filepath):
@@ -349,10 +576,57 @@ def load_products(filepath):
     with open(filepath, 'r', encoding='utf-8') as f:
         return json.load(f)
 
+def clean_surrogates(obj):
+    """
+    Cleans isolated unicode surrogates from data structures to prevent encoding failures on Windows.
+    """
+    if isinstance(obj, str):
+        try:
+            return obj.encode('utf-16', 'surrogatepass').decode('utf-16', 'ignore').encode('utf-8', 'ignore').decode('utf-8', 'ignore')
+        except Exception:
+            return "".join(c for c in obj if not (0xD800 <= ord(c) <= 0xDFFF))
+    elif isinstance(obj, list):
+        return [clean_surrogates(x) for x in obj]
+    elif isinstance(obj, dict):
+        return {k: clean_surrogates(v) for k, v in obj.items()}
+    return obj
+
 def save_products(products, filepath):
-    """Saves products to JSON file."""
-    with open(filepath, 'w', encoding='utf-8') as f:
-        json.dump(products, f, indent=4, ensure_ascii=False)
+    """Saves products to JSON file atomically to prevent corruption."""
+    try:
+        # 1. Clean any isolated surrogates from the data structures to prevent encoding failures
+        cleaned_products = clean_surrogates(products)
+        
+        # 2. Serialize to string in memory first
+        json_str = json.dumps(cleaned_products, indent=4, ensure_ascii=False)
+        
+        # 3. Write to a temporary file in the same directory
+        temp_filepath = filepath + '.tmp'
+        with open(temp_filepath, 'w', encoding='utf-8') as f:
+            f.write(json_str)
+            
+        # 4. Replace original file atomically
+        if os.path.exists(temp_filepath):
+            try:
+                os.replace(temp_filepath, filepath)
+            except Exception:
+                # Fallback to standard write if atomic replace fails due to locks
+                with open(filepath, 'w', encoding='utf-8') as f:
+                    f.write(json_str)
+                if os.path.exists(temp_filepath):
+                    os.remove(temp_filepath)
+                    
+    except Exception as e:
+        logger.error(f"Failed to save products to {filepath}: {e}")
+        # Final emergency fallback: try writing with ensure_ascii=True
+        try:
+            cleaned_products = clean_surrogates(products)
+            json_str = json.dumps(cleaned_products, indent=4, ensure_ascii=True)
+            with open(filepath, 'w', encoding='utf-8') as f:
+                f.write(json_str)
+            logger.info(f"Saved products to {filepath} using emergency ensure_ascii=True fallback.")
+        except Exception as final_err:
+            logger.critical(f"Critical error: could not save database file at all: {final_err}")
 
 def main():
     parser = argparse.ArgumentParser(description="Google/Web Search Product Enriched script with HTML Price Parser")
@@ -373,7 +647,8 @@ def main():
     if os.path.exists(args.output):
         try:
             enriched_products = load_products(args.output)
-            processed_ids = {p.get('id') for p in enriched_products if 'search_results' in p and p.get('id') is not None}
+            # Require len > 0 to identify already processed items since empty arrays represent unsearched/missing products
+            processed_ids = {p.get('id') for p in enriched_products if 'search_results' in p and len(p['search_results']) > 0 and p.get('id') is not None}
             logger.info(f"Resuming progress: {len(processed_ids)} products already enriched in {args.output}")
         except Exception as e:
             logger.warning(f"Could not load existing progress file {args.output}: {e}. Starting fresh.")
@@ -443,6 +718,15 @@ def main():
 
         save_products(output_list, args.output)
         logger.info(f"Saved progress checkpoint to {args.output}")
+
+        # Also sync to React frontend database if different from output
+        react_output = r'frontend/src/data/elements_supply.json'
+        if os.path.abspath(args.output) != os.path.abspath(react_output):
+            try:
+                save_products(output_list, react_output)
+                logger.info(f"Synced progress checkpoint to React frontend: {react_output}")
+            except Exception as e:
+                logger.debug(f"Failed to sync checkpoint to React frontend: {e}")
 
     logger.info(f"Enrichment session finished. Enriched {processed_count} products.")
 
